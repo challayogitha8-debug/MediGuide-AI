@@ -35,6 +35,37 @@ export class ApiRequestError extends Error {
   }
 }
 
+function authErrorMessage(
+  data: unknown,
+  status: number,
+  fallback: string,
+  unavailableMessage: string = fallback,
+): string {
+  if (status >= 500) return unavailableMessage;
+
+  const detail =
+    data && typeof data === 'object'
+      ? (data as Record<string, unknown>).detail
+      : undefined;
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail.flatMap((item) => {
+      if (!item || typeof item !== 'object') return [];
+      const validationError = item as Record<string, unknown>;
+      if (typeof validationError.msg !== 'string') return [];
+      const location = Array.isArray(validationError.loc)
+        ? validationError.loc
+            .filter((part): part is string => typeof part === 'string' && part !== 'body')
+            .join('.')
+        : '';
+      const message = validationError.msg.replace(/^Value error,\s*/, '');
+      return [location ? `${location}: ${message}` : message];
+    });
+    if (messages.length) return messages.join(' ');
+  }
+  return `${fallback} (${status})`;
+}
+
 async function fetchAuthRequest(
   input: RequestInfo | URL,
   init: RequestInit = {},
@@ -54,6 +85,11 @@ async function fetchAuthRequest(
       fetch(input, { ...init, signal: controller.signal }),
       timeoutError,
     ]);
+  } catch (error: unknown) {
+    if (error instanceof TypeError) {
+      throw new Error('Could not reach the MediGuide backend. Check your connection and try again.');
+    }
+    throw error;
   } finally {
     window.clearTimeout(timeout);
   }
@@ -222,7 +258,14 @@ export async function loginApi(params: LoginParams): Promise<AuthResponse> {
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || `Sign in failed (${res.status})`);
+    throw new Error(
+      authErrorMessage(
+        data,
+        res.status,
+        'Sign in failed. Please check your details and try again.',
+        'Sign in is temporarily unavailable. Please try again later.',
+      ),
+    );
   }
   return data;
 }
@@ -346,7 +389,14 @@ export async function signupApi(params: SignupParams): Promise<AuthResponse> {
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || `Registration failed (${res.status})`);
+    throw new Error(
+      authErrorMessage(
+        data,
+        res.status,
+        'Registration could not be completed. Please check your details and try again.',
+        'Registration is temporarily unavailable. Please try again later.',
+      ),
+    );
   }
   return data;
 }
@@ -362,7 +412,14 @@ export async function forgotPasswordApi(params: {
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || `Password reset request failed (${res.status})`);
+    throw new Error(
+      authErrorMessage(
+        data,
+        res.status,
+        'Password reset request failed. Please try again.',
+        'Password reset is temporarily unavailable. Please try again later.',
+      ),
+    );
   }
   return data;
 }
@@ -379,7 +436,14 @@ export async function resetPasswordApi(params: {
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || `Password update failed (${res.status})`);
+    throw new Error(
+      authErrorMessage(
+        data,
+        res.status,
+        'Password update failed. Please try again.',
+        'Password update is temporarily unavailable. Please try again later.',
+      ),
+    );
   }
   return data;
 }
@@ -401,25 +465,38 @@ export async function fetchOAuthStatus(): Promise<OAuthStatusResponse> {
 export async function fetchGoogleAuthUrl(state: string): Promise<OAuthUrlResponse> {
   const res = await fetchAuthRequest(`${API_BASE}/auth/google/url?state=${encodeURIComponent(state)}`);
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to initialize Google OAuth URL');
+    const errorData = await res.json().catch(() => ({}));
+    throw new Error(
+      authErrorMessage(
+        errorData,
+        res.status,
+        'Could not start Google sign-in. Please try again.',
+        'Google sign-in is temporarily unavailable. Please try again later.',
+      ),
+    );
   }
   return await res.json();
 }
 
 export async function exchangeGoogleOAuth(params: {
-  code?: string;
-  id_token?: string;
-  redirect_uri?: string;
+  ticket: string;
+  remember_me: boolean;
 }): Promise<AuthResponse> {
-  const res = await fetchAuthRequest(`${API_BASE}/auth/google/callback`, {
+  const res = await fetchAuthRequest(`${API_BASE}/auth/google/exchange`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || `Google authentication failed (${res.status})`);
+    throw new Error(
+      authErrorMessage(
+        data,
+        res.status,
+        'Google sign-in could not be completed. Please try again.',
+        'Google sign-in is temporarily unavailable. Please try again later.',
+      ),
+    );
   }
   return data;
 }

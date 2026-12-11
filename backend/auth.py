@@ -31,6 +31,7 @@ EMAIL_REGEX = re.compile(r"^[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}$")
 PASSWORD_ITERATIONS = 600_000
 RESET_TOKEN_TTL_SECONDS = 30 * 60
 APPLE_HANDOFF_TTL_SECONDS = 2 * 60
+GOOGLE_HANDOFF_TTL_SECONDS = 2 * 60
 
 
 def database_path() -> str:
@@ -76,7 +77,8 @@ def initialize_database() -> None:
                 role TEXT NOT NULL CHECK (role IN ('doctor', 'patient')),
                 avatar TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                login_method TEXT NOT NULL DEFAULT 'password'
+                login_method TEXT NOT NULL DEFAULT 'password',
+                google_sub TEXT
             );
             CREATE TABLE IF NOT EXISTS sessions (
                 token_hash TEXT PRIMARY KEY,
@@ -94,6 +96,19 @@ def initialize_database() -> None:
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 expires_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS google_handoffs (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS google_handoffs_expiry_idx ON google_handoffs(expires_at);
+            CREATE TABLE IF NOT EXISTS oauth_states (
+                state_hash TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                redirect_uri TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS oauth_states_expiry_idx ON oauth_states(expires_at);
             CREATE TABLE IF NOT EXISTS report_history (
                 id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -128,6 +143,14 @@ def initialize_database() -> None:
             connection.execute(
                 "ALTER TABLE users ADD COLUMN login_method TEXT NOT NULL DEFAULT 'password'"
             )
+        if "google_sub" not in user_columns:
+            connection.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+        connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_idx
+            ON users(google_sub) WHERE google_sub IS NOT NULL
+            """
+        )
         report_columns = {
             column["name"] for column in connection.execute("PRAGMA table_info(report_history)")
         }
@@ -185,6 +208,43 @@ def digest_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def register_oauth_state(provider: str, state: str, redirect_uri: str) -> None:
+    now = int(time.time())
+    with db_session() as connection:
+        connection.execute("DELETE FROM oauth_states WHERE expires_at <= ?", (now,))
+        connection.execute(
+            """
+            INSERT INTO oauth_states(state_hash, provider, redirect_uri, expires_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (digest_token(state), provider, redirect_uri, now + 10 * 60),
+        )
+
+
+def consume_oauth_state(provider: str, state: str, redirect_uri: str) -> bool:
+    now = int(time.time())
+    with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        saved = connection.execute(
+            """
+            SELECT redirect_uri, expires_at
+            FROM oauth_states
+            WHERE state_hash = ? AND provider = ?
+            """,
+            (digest_token(state), provider),
+        ).fetchone()
+        if not saved:
+            return False
+        connection.execute(
+            "DELETE FROM oauth_states WHERE state_hash = ?",
+            (digest_token(state),),
+        )
+        return saved["expires_at"] > now and hmac.compare_digest(
+            saved["redirect_uri"],
+            redirect_uri,
+        )
+
+
 def profile(user: sqlite3.Row) -> "UserProfile":
     return UserProfile(
         id=user["id"],
@@ -197,15 +257,23 @@ def profile(user: sqlite3.Row) -> "UserProfile":
     )
 
 
-def issue_session(user_id: str, remember_me: bool) -> str:
+def create_session_token(
+    connection: sqlite3.Connection,
+    user_id: str,
+    remember_me: bool,
+) -> str:
     token = secrets.token_urlsafe(32)
     expires_at = int(time.time()) + (30 * 24 * 60 * 60 if remember_me else 12 * 60 * 60)
-    with db_session() as connection:
-        connection.execute(
-            "INSERT INTO sessions(token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-            (digest_token(token), user_id, expires_at),
-        )
+    connection.execute(
+        "INSERT INTO sessions(token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+        (digest_token(token), user_id, expires_at),
+    )
     return token
+
+
+def issue_session(user_id: str, remember_me: bool) -> str:
+    with db_session() as connection:
+        return create_session_token(connection, user_id, remember_me)
 
 
 def get_user_by_email(email: str) -> Optional[sqlite3.Row]:
@@ -349,11 +417,9 @@ class OAuthUrlResponse(BaseModel):
     redirect_uri: Optional[str] = None
 
 
-class GoogleOAuthRequest(BaseModel):
-    code: Optional[str] = None
-    id_token: Optional[str] = None
-    redirect_uri: Optional[str] = None
-    expected_role: Optional[Role] = None
+class GoogleHandoffRequest(BaseModel):
+    ticket: str = Field(min_length=32, max_length=256)
+    remember_me: bool = True
 
 
 class AppleHandoffRequest(BaseModel):
@@ -362,11 +428,13 @@ class AppleHandoffRequest(BaseModel):
 
 
 def frontend_url() -> str:
-    return os.getenv("FRONTEND_URL", "http://localhost:5173").strip().rstrip("/")
+    configured_url = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+    return configured_url or "http://localhost:5173"
 
 
 def google_redirect_uri() -> str:
-    return os.getenv("GOOGLE_REDIRECT_URI", f"{frontend_url()}/")
+    configured_uri = os.getenv("GOOGLE_REDIRECT_URI", "").strip()
+    return configured_uri or "http://127.0.0.1:8000/api/auth/google/callback"
 
 
 def apple_redirect_uri() -> str:
@@ -386,6 +454,15 @@ def google_configuration() -> tuple[str, str]:
     )
 
 
+def google_configuration_ready(client_id: str, client_secret: str) -> bool:
+    return bool(
+        client_id
+        and client_secret
+        and "your_" not in client_id.lower()
+        and "your_" not in client_secret.lower()
+    )
+
+
 def apple_configuration() -> tuple[str, str, str, str]:
     return (
         os.getenv("APPLE_CLIENT_ID", "").strip(),
@@ -398,24 +475,36 @@ def apple_configuration() -> tuple[str, str, str, str]:
 @router.post("/login", response_model=AuthResponse)
 async def login(request: LoginRequest) -> AuthResponse:
     email = normalize_email(request.email)
-    user = get_user_by_email(email)
-    if not user or not verify_password(request.password, user["password_hash"]):
+    try:
+        user = get_user_by_email(email)
+        if not user or not verify_password(request.password, user["password_hash"]):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid email or password.",
+            )
+        if request.expected_role and user["role"] != request.expected_role:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"This account is not registered for {request.expected_role.capitalize()} Login.",
+            )
+        with db_session() as connection:
+            connection.execute(
+                "UPDATE users SET login_method = 'password' WHERE id = ?",
+                (user["id"],),
+            )
+        user = get_user_by_id(user["id"])
+        assert user is not None
+        token = issue_session(user["id"], request.remember_me)
+    except sqlite3.Error:
+        logger.exception("Authentication database operation failed during sign in.")
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password.",
-        )
-    if request.expected_role and user["role"] != request.expected_role:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"This account is not registered for {request.expected_role.capitalize()} Login.",
-        )
-    with db_session() as connection:
-        connection.execute("UPDATE users SET login_method = 'password' WHERE id = ?", (user["id"],))
-    user = get_user_by_id(user["id"])
-    assert user is not None
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Sign in is temporarily unavailable. Please try again later.",
+        ) from None
+
     return AuthResponse(
         success=True,
-        token=issue_session(user["id"], request.remember_me),
+        token=token,
         user=profile(user),
         message=f"Welcome back, {user['name']}! Signed in to your {user['role'].capitalize()} dashboard.",
     )
@@ -442,25 +531,39 @@ async def signup(request: SignupRequest) -> AuthResponse:
 
     user_id = f"usr_{uuid.uuid4().hex}"
     try:
+        password_hash = hash_password(request.password)
         with db_session() as connection:
             connection.execute(
                 """
                 INSERT INTO users(id, email, name, password_hash, role)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (user_id, email, name, hash_password(request.password), request.role),
+                (user_id, email, name, password_hash, request.role),
             )
+            token = create_session_token(connection, user_id, remember_me=True)
+            user = connection.execute(
+                """
+                SELECT id, email, name, password_hash, role, avatar, created_at, login_method
+                FROM users WHERE id = ?
+                """,
+                (user_id,),
+            ).fetchone()
     except sqlite3.IntegrityError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email address already exists.",
         ) from None
+    except sqlite3.Error:
+        logger.exception("Authentication database operation failed during registration.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Registration is temporarily unavailable. Please try again later.",
+        ) from None
 
-    user = get_user_by_id(user_id)
     assert user is not None
     return AuthResponse(
         success=True,
-        token=issue_session(user_id, remember_me=True),
+        token=token,
         user=profile(user),
         message=f"Account created successfully as {request.role.capitalize()}!",
     )
@@ -802,9 +905,95 @@ def verify_google_id_token(id_token: str, client_id: str) -> dict:
         options={"require": ["exp", "iat", "iss", "aud", "sub"]},
     )
     email_verified = str(claims.get("email_verified", "")).lower() == "true"
-    if not email_verified or not claims.get("email"):
+    if (
+        not email_verified
+        or not isinstance(claims.get("email"), str)
+        or not isinstance(claims.get("sub"), str)
+        or not claims["sub"].strip()
+    ):
         raise ValueError("Google returned an invalid or unverified identity.")
     return claims
+
+
+def create_google_user(
+    email: str,
+    name: str,
+    avatar: Optional[str],
+    google_sub: str,
+) -> sqlite3.Row:
+    if not google_sub:
+        raise ValueError("Google identity did not include a subject.")
+    if not isinstance(avatar, str):
+        avatar = None
+    if avatar:
+        parsed_avatar = urllib.parse.urlparse(avatar)
+        if parsed_avatar.scheme != "https" or not parsed_avatar.netloc:
+            avatar = None
+
+    user_name = name.strip()[:100] or "Google User"
+    with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        linked_user = connection.execute(
+            "SELECT id FROM users WHERE google_sub = ?",
+            (google_sub,),
+        ).fetchone()
+        email_user = connection.execute(
+            "SELECT id, google_sub FROM users WHERE email = ? COLLATE NOCASE",
+            (email,),
+        ).fetchone()
+
+        if linked_user and email_user and linked_user["id"] != email_user["id"]:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This Google account conflicts with an existing user account.",
+            )
+
+        if linked_user:
+            user_id = linked_user["id"]
+            connection.execute(
+                """
+                UPDATE users
+                SET email = ?, name = ?, avatar = COALESCE(?, avatar), login_method = 'google'
+                WHERE id = ?
+                """,
+                (email, user_name, avatar, user_id),
+            )
+        elif email_user:
+            if email_user["google_sub"] and email_user["google_sub"] != google_sub:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This email address is linked to a different Google account.",
+                )
+            user_id = email_user["id"]
+            connection.execute(
+                """
+                UPDATE users
+                SET google_sub = ?, name = ?, avatar = COALESCE(?, avatar), login_method = 'google'
+                WHERE id = ?
+                """,
+                (google_sub, user_name, avatar, user_id),
+            )
+        else:
+            user_id = f"usr_{uuid.uuid4().hex}"
+            connection.execute(
+                """
+                INSERT INTO users(
+                    id, email, name, password_hash, role, avatar, login_method, google_sub
+                )
+                VALUES (?, ?, ?, NULL, 'patient', ?, 'google', ?)
+                """,
+                (user_id, email, user_name, avatar, google_sub),
+            )
+
+        user = connection.execute(
+            """
+            SELECT id, email, name, password_hash, role, avatar, created_at, login_method
+            FROM users WHERE id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+    assert user is not None
+    return user
 
 
 def create_oauth_user(
@@ -843,7 +1032,7 @@ def create_oauth_user(
 async def oauth_status() -> OAuthStatusResponse:
     google_id, google_secret = google_configuration()
     apple_id, apple_team, apple_key, apple_private = apple_configuration()
-    google_ready = bool(google_id and google_secret and "your_" not in google_id)
+    google_ready = google_configuration_ready(google_id, google_secret)
     apple_ready = bool(
         apple_id
         and apple_team
@@ -865,13 +1054,21 @@ async def oauth_status() -> OAuthStatusResponse:
 async def google_auth_url(state: str = Query(min_length=32, max_length=256)) -> OAuthUrlResponse:
     client_id, client_secret = google_configuration()
     required = ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI"]
-    if not client_id or not client_secret or "your_" in client_id:
+    if not google_configuration_ready(client_id, client_secret):
         return OAuthUrlResponse(
             configured=False,
             message="Google OAuth is not fully configured on the server.",
             required_env_vars=required,
             redirect_uri=google_redirect_uri(),
         )
+    try:
+        register_oauth_state("google", state, google_redirect_uri())
+    except sqlite3.Error:
+        logger.exception("Could not save Google OAuth state.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google sign-in is temporarily unavailable. Please try again later.",
+        ) from None
     params = {
         "client_id": client_id,
         "redirect_uri": google_redirect_uri(),
@@ -891,61 +1088,162 @@ async def google_auth_url(state: str = Query(min_length=32, max_length=256)) -> 
     )
 
 
-@router.post("/google/callback", response_model=AuthResponse)
-async def google_auth_callback(request: GoogleOAuthRequest) -> AuthResponse:
-    client_id, client_secret = google_configuration()
-    if not client_id or not client_secret:
-        raise HTTPException(
-            status_code=503,
-            detail="Google OAuth is not configured on the server.",
+def google_frontend_redirect(
+    oauth_error: str,
+    state: Optional[str] = None,
+) -> RedirectResponse:
+    params = {"oauth_provider": "google", "oauth_error": oauth_error}
+    if state:
+        params["state"] = state
+    return RedirectResponse(
+        f"{frontend_url()}/#{urllib.parse.urlencode(params)}",
+        status_code=303,
+    )
+
+
+@router.get("/google/callback")
+async def google_auth_callback(
+    state: Optional[str] = Query(default=None, max_length=256),
+    code: Optional[str] = Query(default=None, max_length=4096),
+    error: Optional[str] = Query(default=None, max_length=100),
+) -> RedirectResponse:
+    if not state or not 32 <= len(state) <= 256:
+        return google_frontend_redirect("invalid_state")
+
+    try:
+        state_valid = consume_oauth_state(
+            "google",
+            state,
+            google_redirect_uri(),
         )
-    if request.redirect_uri != google_redirect_uri():
-        raise HTTPException(status_code=400, detail="Google OAuth redirect URI mismatch.")
-    if not request.code and not request.id_token:
-        raise HTTPException(status_code=400, detail="Missing Google authorization code.")
+    except sqlite3.Error:
+        logger.exception("Could not validate Google OAuth state.")
+        return google_frontend_redirect("temporarily_unavailable", state)
+    if not state_valid:
+        return google_frontend_redirect("invalid_state", state)
+    if error:
+        return google_frontend_redirect(
+            "access_denied" if error == "access_denied" else "provider_error",
+            state,
+        )
+    if not code:
+        return google_frontend_redirect("invalid_response", state)
+
+    client_id, client_secret = google_configuration()
+    if not google_configuration_ready(client_id, client_secret):
+        return google_frontend_redirect("not_configured", state)
+
     try:
-        if request.code:
-            form_data = urllib.parse.urlencode(
-                {
-                    "code": request.code,
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "redirect_uri": google_redirect_uri(),
-                    "grant_type": "authorization_code",
-                }
-            ).encode("utf-8")
-            token_data = http_json(
-                "https://oauth2.googleapis.com/token",
-                data=form_data,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-            provider_token = token_data.get("id_token")
-            if not provider_token:
-                raise ValueError("Google did not return an ID token.")
-        else:
-            provider_token = request.id_token
-        claims = verify_google_id_token(provider_token or "", client_id)
-    except (RuntimeError, ValueError, jwt.PyJWTError) as error:
+        form_data = urllib.parse.urlencode(
+            {
+                "code": code,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "redirect_uri": google_redirect_uri(),
+                "grant_type": "authorization_code",
+            }
+        ).encode("utf-8")
+        token_data = http_json(
+            "https://oauth2.googleapis.com/token",
+            data=form_data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        provider_token = token_data.get("id_token")
+        if not provider_token:
+            raise ValueError("Google did not return an ID token.")
+        claims = verify_google_id_token(provider_token, client_id)
+    except RuntimeError as error:
+        logger.warning("Google OAuth provider request failed.")
+        return google_frontend_redirect("temporarily_unavailable", state)
+    except (ValueError, jwt.PyJWTError) as error:
         logger.warning("Google OAuth authentication failed.")
-        raise HTTPException(status_code=401, detail="Google authentication could not be verified.") from error
-    email = normalize_email(claims["email"])
+        return google_frontend_redirect("authentication_failed", state)
+
     try:
-        user = create_oauth_user(
+        email = normalize_email(claims["email"])
+        user = create_google_user(
             email,
             str(claims.get("name") or "Google User"),
             claims.get("picture"),
-            update_profile=True,
+            claims["sub"],
         )
+        ticket = secrets.token_urlsafe(32)
+        with db_session() as connection:
+            connection.execute(
+                "INSERT INTO google_handoffs(token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+                (
+                    digest_token(ticket),
+                    user["id"],
+                    int(time.time()) + GOOGLE_HANDOFF_TTL_SECONDS,
+                ),
+            )
+    except HTTPException as error:
+        if error.status_code == status.HTTP_409_CONFLICT:
+            return google_frontend_redirect("account_conflict", state)
+        return google_frontend_redirect("authentication_failed", state)
     except sqlite3.IntegrityError:
-        raise HTTPException(status_code=409, detail="Unable to create the account.") from None
-    if request.expected_role and user["role"] != request.expected_role:
+        return google_frontend_redirect("account_conflict", state)
+    except sqlite3.Error:
+        logger.exception("Authentication database operation failed during Google sign in.")
+        return google_frontend_redirect("temporarily_unavailable", state)
+    return RedirectResponse(
+        f"{frontend_url()}/#"
+        + urllib.parse.urlencode(
+            {
+                "oauth_provider": "google",
+                "oauth_ticket": ticket,
+                "state": state,
+            }
+        ),
+        status_code=303,
+    )
+
+
+@router.post("/google/exchange", response_model=AuthResponse)
+async def google_handoff_exchange(request: GoogleHandoffRequest) -> AuthResponse:
+    now = int(time.time())
+    try:
+        with db_session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "DELETE FROM google_handoffs WHERE expires_at <= ?",
+                (now,),
+            )
+            handoff = connection.execute(
+                "SELECT user_id FROM google_handoffs WHERE token_hash = ? AND expires_at > ?",
+                (digest_token(request.ticket), now),
+            ).fetchone()
+            if not handoff:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Google authentication ticket is invalid or expired.",
+                )
+            connection.execute(
+                "DELETE FROM google_handoffs WHERE token_hash = ?",
+                (digest_token(request.ticket),),
+            )
+            user = connection.execute(
+                """
+                SELECT id, email, name, password_hash, role, avatar, created_at, login_method
+                FROM users WHERE id = ?
+                """,
+                (handoff["user_id"],),
+            ).fetchone()
+            if not user:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Google account is no longer available.",
+                )
+        token = issue_session(user["id"], remember_me=request.remember_me)
+    except sqlite3.Error:
+        logger.exception("Authentication database operation failed during Google handoff.")
         raise HTTPException(
-            status_code=403,
-            detail=f"This account is not registered for {request.expected_role.capitalize()} Login.",
-        )
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google sign-in is temporarily unavailable. Please try again later.",
+        ) from None
     return AuthResponse(
         success=True,
-        token=issue_session(user["id"], remember_me=True),
+        token=token,
         user=profile(user),
         message=f"Signed in successfully with Google as {user['name']}.",
     )

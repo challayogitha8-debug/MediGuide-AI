@@ -17,7 +17,14 @@ from uuid import uuid4
 import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
-from backend.ai_service import AIService, GeminiProvider, OpenAIProvider, ProviderAnswer, ProviderFailure
+from backend.ai_service import (
+    AIService,
+    GeminiProvider,
+    GroqProvider,
+    OpenAIProvider,
+    ProviderAnswer,
+    ProviderFailure,
+)
 
 _test_dir = tempfile.TemporaryDirectory(prefix="mediguide-auth-tests-")
 os.environ["MEDIGUIDE_DB_PATH"] = str(Path(_test_dir.name) / "auth-tests.sqlite3")
@@ -65,7 +72,9 @@ class FakeGeminiModels:
     def generate_content(self, *, model, contents, config=None):
         self.calls.append({"model": model, "contents": contents, "config": config})
         if self.fail_sequence:
-            raise self.fail_sequence.pop(0)
+            failure = self.fail_sequence.pop(0)
+            if failure is not None:
+                raise failure
         if self.fail_with:
             raise self.fail_with
         return SimpleNamespace(
@@ -108,12 +117,34 @@ class FakeSecondaryProvider:
         )
 
 
+class FakeGroqProvider(FakeSecondaryProvider):
+    name = "groq"
+
+    def generate(self, system_prompt, history, message):
+        self.calls.append(
+            {"system_prompt": system_prompt, "history": history, "message": message}
+        )
+        if self.fail_with:
+            raise self.fail_with
+        return ProviderAnswer(
+            "Generated answer from Groq for the submitted healthcare question.",
+            15,
+            20,
+        )
+
+
 class AuthenticationTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         _test_dir.cleanup()
 
     def setUp(self):
+        self.groq_env_patcher = patch.dict(
+            os.environ,
+            {"GROQ_API_KEY": "", "GROQ_MODEL": ""},
+        )
+        self.groq_env_patcher.start()
+        self.addCleanup(self.groq_env_patcher.stop)
         self.email = f"user-{uuid4().hex[:12]}@example.test"
         self.password = "correct horse battery"
         main.AI_SERVICE = AIService(
@@ -134,6 +165,24 @@ class AuthenticationTests(unittest.TestCase):
                 **extra,
             },
         )
+
+    def google_callback_and_exchange(self, code, state, remember_me=True):
+        callback = client.get(
+            "/api/auth/google/callback",
+            params={"code": code, "state": state},
+            follow_redirects=False,
+        )
+        fragment = parse_qs(urlparse(callback.headers.get("location", "")).fragment)
+        ticket = fragment.get("oauth_ticket", [None])[0]
+        exchange = (
+            client.post(
+                "/api/auth/google/exchange",
+                json={"ticket": ticket, "remember_me": remember_me},
+            )
+            if ticket
+            else None
+        )
+        return callback, exchange, fragment
 
     def smtp_environment(self):
         return patch.dict(
@@ -170,7 +219,11 @@ class AuthenticationTests(unittest.TestCase):
 
         patient_portal = client.post(
             "/api/auth/login",
-            json={"email": self.email, "password": self.password, "expected_role": "patient"},
+            json={
+                "email": f"  {self.email.upper()}  ",
+                "password": self.password,
+                "expected_role": "patient",
+            },
         )
         self.assertEqual(patient_portal.status_code, 200)
 
@@ -182,7 +235,6 @@ class AuthenticationTests(unittest.TestCase):
             client.get("/api/auth/me", headers={"Authorization": "Bearer forged-token"}).status_code,
             401,
         )
-
         self.assertEqual(
             client.post("/api/auth/logout", headers={"Authorization": f"Bearer {token}"}).status_code,
             200,
@@ -191,6 +243,87 @@ class AuthenticationTests(unittest.TestCase):
             client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code,
             401,
         )
+
+    def test_remember_me_controls_server_session_expiration(self):
+        self.signup()
+        remembered = client.post(
+            "/api/auth/login",
+            json={
+                "email": self.email,
+                "password": self.password,
+                "remember_me": True,
+            },
+        )
+        temporary = client.post(
+            "/api/auth/login",
+            json={
+                "email": self.email,
+                "password": self.password,
+                "remember_me": False,
+            },
+        )
+        self.assertEqual(remembered.status_code, 200)
+        self.assertEqual(temporary.status_code, 200)
+
+        with auth.db_session() as connection:
+            remembered_expiry = connection.execute(
+                "SELECT expires_at FROM sessions WHERE token_hash = ?",
+                (auth.digest_token(remembered.json()["token"]),),
+            ).fetchone()["expires_at"]
+            temporary_expiry = connection.execute(
+                "SELECT expires_at FROM sessions WHERE token_hash = ?",
+                (auth.digest_token(temporary.json()["token"]),),
+            ).fetchone()["expires_at"]
+
+        now = int(time.time())
+        self.assertGreaterEqual(remembered_expiry - now, 30 * 24 * 60 * 60 - 5)
+        self.assertLessEqual(remembered_expiry - now, 30 * 24 * 60 * 60 + 5)
+        self.assertGreaterEqual(temporary_expiry - now, 12 * 60 * 60 - 5)
+        self.assertLessEqual(temporary_expiry - now, 12 * 60 * 60 + 5)
+
+    def test_existing_database_migrates_google_identity_and_oauth_state_schema(self):
+        with tempfile.TemporaryDirectory(prefix="mediguide-oauth-migration-") as directory:
+            legacy_path = Path(directory) / "legacy.sqlite3"
+            connection = sqlite3.connect(legacy_path)
+            try:
+                connection.execute(
+                    """
+                    CREATE TABLE users (
+                        id TEXT PRIMARY KEY,
+                        email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                        name TEXT NOT NULL,
+                        password_hash TEXT,
+                        role TEXT NOT NULL,
+                        avatar TEXT,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        login_method TEXT NOT NULL DEFAULT 'password'
+                    )
+                    """
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            with patch.object(auth, "database_path", return_value=str(legacy_path)):
+                auth.initialize_database()
+
+            connection = sqlite3.connect(legacy_path)
+            try:
+                user_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(users)")
+                }
+                oauth_state_table = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'oauth_states'"
+                ).fetchone()
+                google_sub_index = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'users_google_sub_idx'"
+                ).fetchone()
+            finally:
+                connection.close()
+
+        self.assertIn("google_sub", user_columns)
+        self.assertIsNotNone(oauth_state_table)
+        self.assertIsNotNone(google_sub_index)
 
     def test_doctor_signup_requires_server_authorization_and_role_is_persisted(self):
         request = {
@@ -572,6 +705,77 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(len(secondary.calls), 1)
         self.assertEqual(service.status_snapshot()["active_provider"], "secondary")
 
+    def test_five_consecutive_chat_requests_succeed_during_gemini_cooldown(self):
+        fake_gemini = FakeGeminiClient()
+        fake_gemini.models.fail_sequence = [
+            None,
+            None,
+            FakeGeminiProviderError(
+                429,
+                details={"error": {"details": [{"retryDelay": "3600s"}]}},
+            ),
+        ]
+        secondary = FakeSecondaryProvider()
+        service = AIService(lambda: fake_gemini, secondary_provider=secondary)
+        questions = [
+            "What is hemoglobin?",
+            "What does high LDL cholesterol mean?",
+            "How can I improve my iron levels?",
+            "What are the benefits of drinking water?",
+            "How can I improve my sleep?",
+        ]
+
+        with patch.object(main, "AI_SERVICE", service):
+            responses = [
+                client.post(
+                    "/api/chat",
+                    json={"message": question, "language": "en"},
+                )
+                for question in questions
+            ]
+
+        self.assertTrue(all(response.status_code == 200 for response in responses))
+        self.assertEqual(
+            [response.json()["provider"] for response in responses],
+            ["gemini", "gemini", "secondary", "secondary", "secondary"],
+        )
+        self.assertTrue(all(response.json()["reply"].strip() for response in responses))
+        self.assertEqual(len(fake_gemini.models.calls), 3)
+        self.assertEqual(len(secondary.calls), 3)
+        self.assertGreater(service.provider_cooldown_remaining("gemini"), 0)
+        self.assertEqual(service.provider_cooldown_remaining("secondary"), 0)
+
+    def test_quota_exhaustion_cools_only_the_failed_provider(self):
+        fake_gemini = FakeGeminiClient()
+        fake_gemini.models.fail_with = FakeGeminiProviderError(
+            429,
+            details={"error": {"message": "quota exceeded"}},
+        )
+        secondary = FakeSecondaryProvider()
+        service = AIService(lambda: fake_gemini, secondary_provider=secondary)
+
+        with patch.object(main, "AI_SERVICE", service), patch.dict(
+            os.environ,
+            {"AI_QUOTA_COOLDOWN_SECONDS": "300"},
+        ):
+            first = client.post(
+                "/api/chat",
+                json={"message": "What is hemoglobin?", "language": "en"},
+            )
+            second = client.post(
+                "/api/chat",
+                json={"message": "What is high LDL?", "language": "en"},
+            )
+
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(first.json()["provider"], "secondary")
+        self.assertEqual(second.json()["provider"], "secondary")
+        self.assertEqual(len(fake_gemini.models.calls), 1)
+        self.assertEqual(len(secondary.calls), 2)
+        self.assertGreaterEqual(service.provider_cooldown_remaining("gemini"), 299)
+        self.assertEqual(service.provider_cooldown_remaining("secondary"), 0)
+
     def test_chat_falls_back_when_gemini_credentials_are_rejected(self):
         fake_gemini = FakeGeminiClient()
         fake_gemini.models.fail_with = FakeGeminiProviderError(401)
@@ -626,7 +830,7 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json()["detail"], "AI services are temporarily unavailable. Please try again later.")
         self.assertNotIn("provider error details are private", response.text)
-        self.assertEqual(service.metrics_snapshot()["service"]["provider_switches"], 1)
+        self.assertEqual(service.metrics_snapshot()["service"]["provider_switches"], 2)
         self.assertEqual(service.status_snapshot()["status"], "unavailable")
 
     def test_chat_network_timeout_uses_secondary_provider(self):
@@ -793,6 +997,181 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(request["messages"][1]["content"], "What is WBC?")
         self.assertEqual(request["messages"][2]["content"], "What is its normal range?")
 
+    def test_groq_provider_uses_configured_model_and_official_sdk_base_url(self):
+        fake_client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=unittest.mock.Mock(
+                        return_value=SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    message=SimpleNamespace(
+                                        content="Generated by configured Groq."
+                                    )
+                                )
+                            ],
+                            usage=SimpleNamespace(prompt_tokens=5, completion_tokens=8),
+                        )
+                    )
+                )
+            )
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "GROQ_API_KEY": "test-only-groq-key",
+                "GROQ_MODEL": "test-groq-model",
+                "GROQ_TIMEOUT_SECONDS": "25",
+            },
+        ), patch("openai.OpenAI", return_value=fake_client) as openai_client:
+            provider = GroqProvider()
+            answer = provider.generate(
+                "Respond in Hindi.",
+                [{"role": "user", "content": "What is WBC?"}],
+                "What is its normal range?",
+            )
+
+        self.assertTrue(provider.configured)
+        self.assertEqual(answer.text, "Generated by configured Groq.")
+        self.assertEqual(answer.input_tokens, 5)
+        self.assertEqual(answer.output_tokens, 8)
+        openai_client.assert_called_once_with(
+            api_key="test-only-groq-key",
+            timeout=25,
+            max_retries=0,
+            base_url="https://api.groq.com/openai/v1",
+        )
+        request = fake_client.chat.completions.create.call_args.kwargs
+        self.assertEqual(request["model"], "test-groq-model")
+        self.assertEqual(request["messages"][0]["content"], "Respond in Hindi.")
+        self.assertEqual(request["messages"][-1]["content"], "What is its normal range?")
+
+    def test_groq_gemini_openai_fallback_order_and_provider_metrics(self):
+        groq = FakeGroqProvider(
+            fail_with=ProviderFailure("groq", "rate_limit", 429, 300),
+        )
+        gemini = FakeGeminiClient()
+        gemini.models.fail_with = FakeGeminiProviderError(503)
+        openai = FakeSecondaryProvider()
+        service = AIService(
+            lambda: gemini,
+            secondary_provider=openai,
+            groq_provider=groq,
+        )
+
+        with patch.object(main, "AI_SERVICE", service):
+            response = client.post(
+                "/api/chat",
+                json={"message": "What is hemoglobin?", "language": "en"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["provider"], "secondary")
+        self.assertTrue(response.json()["fallback_used"])
+        self.assertEqual(len(groq.calls), 1)
+        self.assertEqual(len(gemini.models.calls), 1)
+        self.assertEqual(len(openai.calls), 1)
+        self.assertGreaterEqual(service.provider_cooldown_remaining("groq"), 299)
+        snapshot = service.status_snapshot()
+        self.assertEqual(snapshot["active_provider"], "secondary")
+        self.assertTrue(snapshot["providers"]["groq"]["configured"])
+        self.assertEqual(snapshot["providers"]["groq"]["status"], "rate_limit")
+        metrics = service.metrics_snapshot()
+        self.assertEqual(metrics["groq"]["failures"], 1)
+        self.assertEqual(metrics["gemini"]["failures"], 1)
+        self.assertEqual(metrics["secondary"]["successes"], 1)
+        self.assertIn("groq", metrics["providers_configured"])
+
+    def test_groq_404_is_classified_as_invalid_model_or_resource(self):
+        class FakeGroqNotFoundError(Exception):
+            status_code = 404
+            body = {"error": {"code": "model_not_found"}}
+
+            def __init__(self):
+                super().__init__("private provider response")
+
+        with patch.dict(
+            os.environ,
+            {
+                "GROQ_API_KEY": "test-only-groq-key",
+                "GROQ_MODEL": "test-groq-model",
+            },
+        ), patch("openai.OpenAI") as openai_client:
+            openai_client.return_value.chat.completions.create.side_effect = (
+                FakeGroqNotFoundError()
+            )
+            provider = GroqProvider()
+            with self.assertRaises(ProviderFailure) as failure:
+                provider.generate("Answer in English.", [], "What is WBC?")
+
+        self.assertEqual(failure.exception.status_code, 404)
+        self.assertEqual(failure.exception.category, "invalid_request")
+        self.assertNotIn("private provider response", str(failure.exception))
+
+    def test_groq_error_logging_includes_safe_fields_without_prompt_or_key(self):
+        class FakeGroqNotFoundError(Exception):
+            status_code = 404
+            body = {
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "model_not_found",
+                    "param": "model",
+                    "message": "Do not include the user question in logs.",
+                }
+            }
+
+            def __init__(self):
+                super().__init__("private provider error")
+
+        with patch.dict(
+            os.environ,
+            {
+                "GROQ_API_KEY": "test-only-groq-secret",
+                "GROQ_MODEL": "test-groq-model",
+            },
+        ), patch("openai.OpenAI") as openai_client:
+            openai_client.return_value.chat.completions.create.side_effect = (
+                FakeGroqNotFoundError()
+            )
+            provider = GroqProvider()
+            with self.assertLogs("MediGuide.ai", level="WARNING") as captured:
+                with self.assertRaises(ProviderFailure):
+                    provider.generate(
+                        "Private healthcare question should not be logged.",
+                        [],
+                        "Private healthcare question should not be logged.",
+                    )
+
+        logs = "\n".join(captured.output)
+        self.assertIn("model_not_found", logs)
+        self.assertIn("invalid_request_error", logs)
+        self.assertIn("http_status=404", logs)
+        self.assertNotIn("test-only-groq-secret", logs)
+        self.assertNotIn("Private healthcare question", logs)
+        self.assertNotIn("Do not include the user question", logs)
+
+    def test_groq_404_still_falls_back_to_gemini(self):
+        groq = FakeGroqProvider(
+            fail_with=ProviderFailure("groq", "invalid_request", 404),
+        )
+        gemini = FakeGeminiClient()
+        service = AIService(
+            lambda: gemini,
+            secondary_provider=FakeSecondaryProvider(configured=False),
+            groq_provider=groq,
+        )
+
+        with patch.object(main, "AI_SERVICE", service):
+            response = client.post(
+                "/api/chat",
+                json={"message": "What is hemoglobin?", "language": "en"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["provider"], "gemini")
+        self.assertEqual(len(groq.calls), 1)
+        self.assertEqual(len(gemini.models.calls), 1)
+
     def test_openai_sdk_provider_classifies_authentication_and_timeout_errors(self):
         class FakeOpenAIError(Exception):
             def __init__(self, status_code):
@@ -819,10 +1198,14 @@ class AuthenticationTests(unittest.TestCase):
             self.assertEqual(timeout_error.exception.category, "timeout")
             self.assertNotIn("private timeout detail", str(timeout_error.exception))
 
-    def test_openai_quota_error_is_not_retried_without_provider_retry_hint(self):
+    def test_openai_quota_error_body_is_not_retried_even_with_retry_header(self):
         class FakeOpenAIError(Exception):
             status_code = 429
-            code = "insufficient_quota"
+            body = {"error": {"code": "insufficient_quota"}}
+
+            def __init__(self):
+                super().__init__("provider rate limit")
+                self.response = SimpleNamespace(headers={"Retry-After": "0"})
 
         with patch.dict(
             os.environ,
@@ -903,7 +1286,7 @@ class AuthenticationTests(unittest.TestCase):
             "What is its normal range?",
         )
 
-    def test_database_failure_returns_server_error_without_leaking_details(self):
+    def test_database_failure_returns_safe_unavailable_error(self):
         with patch.object(auth, "connect_db", side_effect=sqlite3.OperationalError("private database path")):
             response = failure_client.post(
                 "/api/auth/signup",
@@ -914,8 +1297,24 @@ class AuthenticationTests(unittest.TestCase):
                     "role": "patient",
                 },
             )
-        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.json()["detail"],
+            "Registration is temporarily unavailable. Please try again later.",
+        )
         self.assertNotIn("private database path", response.text)
+
+        with patch.object(auth, "connect_db", side_effect=sqlite3.OperationalError("private database path")):
+            login_response = failure_client.post(
+                "/api/auth/login",
+                json={"email": self.email, "password": self.password},
+            )
+        self.assertEqual(login_response.status_code, 503)
+        self.assertEqual(
+            login_response.json()["detail"],
+            "Sign in is temporarily unavailable. Please try again later.",
+        )
+        self.assertNotIn("private database path", login_response.text)
 
     def test_password_reset_requires_delivery_and_token_is_single_use(self):
         self.signup()
@@ -985,12 +1384,19 @@ class AuthenticationTests(unittest.TestCase):
         keys = (
             "GOOGLE_CLIENT_ID",
             "GOOGLE_CLIENT_SECRET",
+            "GOOGLE_REDIRECT_URI",
             "APPLE_CLIENT_ID",
             "APPLE_TEAM_ID",
             "APPLE_KEY_ID",
             "APPLE_PRIVATE_KEY",
         )
-        with patch.dict(os.environ, {key: "" for key in keys}):
+        with patch.dict(
+            os.environ,
+            {
+                **{key: "" for key in keys},
+                "GOOGLE_REDIRECT_URI": "http://127.0.0.1:8000/api/auth/google/callback",
+            },
+        ):
             oauth_status = client.get("/api/auth/oauth-status")
             google = client.get("/api/auth/google/url", params={"state": "s" * 64})
             apple = client.get("/api/auth/apple/url", params={"state": "s" * 64})
@@ -998,6 +1404,11 @@ class AuthenticationTests(unittest.TestCase):
         self.assertFalse(oauth_status.json()["google_configured"])
         self.assertFalse(oauth_status.json()["apple_configured"])
         self.assertFalse(google.json()["configured"])
+        self.assertEqual(
+            google.json()["redirect_uri"],
+            "http://127.0.0.1:8000/api/auth/google/callback",
+        )
+        self.assertIn("not fully configured", google.json()["message"])
         self.assertIn("GOOGLE_CLIENT_SECRET", google.json()["required_env_vars"])
         self.assertFalse(apple.json()["configured"])
         self.assertIn("APPLE_PRIVATE_KEY", apple.json()["required_env_vars"])
@@ -1015,60 +1426,68 @@ class AuthenticationTests(unittest.TestCase):
             )
         self.assertFalse(insecure_apple.json()["configured"])
 
-    def test_google_oauth_code_exchange_verifies_provider_identity_and_role(self):
+    def test_google_oauth_backend_callback_handoff_and_account_lifecycle(self):
         client_id = "test-google-client.apps.example.test"
-        state = "g" * 64
-        with patch.dict(
-            os.environ,
-            {
-                "GOOGLE_CLIENT_ID": client_id,
-                "GOOGLE_CLIENT_SECRET": "test-client-secret",
-                "GOOGLE_REDIRECT_URI": "http://localhost:5173/",
-            },
-        ):
-            authorization = client.get(
-                "/api/auth/google/url",
-                params={"state": state},
-            ).json()
-            self.assertTrue(authorization["configured"])
-            authorization_params = parse_qs(urlparse(authorization["auth_url"]).query)
-            self.assertEqual(authorization_params["state"], [state])
-            self.assertEqual(authorization_params["redirect_uri"], ["http://localhost:5173/"])
-            self.assertEqual(authorization_params["prompt"], ["select_account"])
+        redirect_uri = "http://127.0.0.1:8000/api/auth/google/callback"
+        oauth_env = {
+            "GOOGLE_CLIENT_ID": client_id,
+            "GOOGLE_CLIENT_SECRET": "test-client-secret",
+            "GOOGLE_REDIRECT_URI": redirect_uri,
+            "FRONTEND_URL": "http://localhost:5173/",
+        }
+        signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        google_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key()))
+        google_jwk["kid"] = "google-test-key"
 
-            google_signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-            google_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(google_signing_key.public_key()))
-            google_jwk["kid"] = "google-test-key"
-            claims = {
-                "aud": client_id,
-                "iss": "https://accounts.google.com",
-                "iat": int(auth.time.time()),
-                "exp": int(auth.time.time()) + 300,
-                "email_verified": "true",
-                "sub": f"google-{uuid4().hex}",
-                "email": self.email,
-                "name": "Google Test User",
-                "picture": "https://profiles.example.test/google-user.png",
-            }
-            provider_token = jwt.encode(
+        def make_token(claims):
+            return jwt.encode(
                 claims,
-                google_signing_key,
+                signing_key,
                 algorithm="RS256",
                 headers={"kid": "google-test-key"},
             )
-            with patch.object(
-                auth,
-                "http_json",
-                side_effect=[{"id_token": provider_token}, {"keys": [google_jwk]}],
-            ):
-                response = client.post(
-                    "/api/auth/google/callback",
-                    json={
-                        "code": "single-use-provider-code",
-                        "redirect_uri": "http://localhost:5173/",
-                    },
-                )
+
+        def start_google_flow(state):
+            return client.get("/api/auth/google/url", params={"state": state})
+
+        claims = {
+            "aud": client_id,
+            "iss": "https://accounts.google.com",
+            "iat": int(auth.time.time()),
+            "exp": int(auth.time.time()) + 300,
+            "email_verified": "true",
+            "sub": f"google-{uuid4().hex}",
+            "email": self.email.upper(),
+            "name": "Google Test User",
+            "picture": "https://profiles.example.test/google-user.png",
+        }
+        state = f"g{uuid4().hex}"
+        with patch.dict(os.environ, oauth_env), patch.object(
+            auth,
+            "http_json",
+            side_effect=[{"id_token": make_token(claims)}, {"keys": [google_jwk]}],
+        ):
+            authorization = start_google_flow(state).json()
+            self.assertTrue(authorization["configured"])
+            authorization_params = parse_qs(urlparse(authorization["auth_url"]).query)
+            self.assertEqual(authorization_params["state"], [state])
+            self.assertEqual(authorization_params["redirect_uri"], [redirect_uri])
+            self.assertEqual(authorization_params["prompt"], ["select_account"])
+            callback, response, fragment = self.google_callback_and_exchange(
+                "single-use-provider-code", state, remember_me=False
+            )
+
+        self.assertEqual(callback.status_code, 303)
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(fragment["oauth_provider"], ["google"])
+        self.assertEqual(fragment["state"], [state])
+        self.assertNotIn("token=", callback.headers["location"])
+        handoff_ticket = fragment["oauth_ticket"][0]
+        replayed_ticket = client.post(
+            "/api/auth/google/exchange",
+            json={"ticket": handoff_ticket},
+        )
+        self.assertEqual(replayed_ticket.status_code, 401)
         self.assertEqual(response.json()["user"]["email"], self.email)
         self.assertEqual(response.json()["user"]["role"], "patient")
         self.assertEqual(response.json()["user"]["name"], "Google Test User")
@@ -1076,6 +1495,27 @@ class AuthenticationTests(unittest.TestCase):
             response.json()["user"]["avatar"],
             "https://profiles.example.test/google-user.png",
         )
+        with auth.db_session() as connection:
+            new_google_user = connection.execute(
+                "SELECT google_sub, password_hash FROM users WHERE id = ?",
+                (response.json()["user"]["id"],),
+            ).fetchone()
+        self.assertEqual(new_google_user["google_sub"], claims["sub"])
+        self.assertIsNone(new_google_user["password_hash"])
+        with auth.db_session() as connection:
+            session = connection.execute(
+                "SELECT expires_at FROM sessions WHERE user_id = ? LIMIT 1",
+                (response.json()["user"]["id"],),
+            ).fetchone()
+        self.assertLessEqual(session["expires_at"] - int(auth.time.time()), 12 * 60 * 60)
+
+        with patch.dict(os.environ, oauth_env):
+            replay, replay_exchange, replay_fragment = self.google_callback_and_exchange(
+                "single-use-provider-code", state
+            )
+        self.assertEqual(replay.status_code, 303)
+        self.assertIsNone(replay_exchange)
+        self.assertEqual(replay_fragment["oauth_error"], ["invalid_state"])
 
         existing_email = f"existing-{uuid4().hex[:12]}@example.test"
         registered = self.signup(email=existing_email)
@@ -1087,66 +1527,124 @@ class AuthenticationTests(unittest.TestCase):
             "name": "Updated Google Profile",
             "picture": "https://profiles.example.test/updated-google-user.png",
         }
-        existing_token = jwt.encode(
-            existing_claims,
-            google_signing_key,
-            algorithm="RS256",
-            headers={"kid": "google-test-key"},
-        )
-        with patch.dict(
-            os.environ,
-            {
-                "GOOGLE_CLIENT_ID": client_id,
-                "GOOGLE_CLIENT_SECRET": "test-client-secret",
-                "GOOGLE_REDIRECT_URI": "http://localhost:5173/",
-            },
-        ), patch.object(
+        existing_state = f"e{uuid4().hex}"
+        with patch.dict(os.environ, oauth_env), patch.object(
             auth,
             "http_json",
-            side_effect=[
-                {"id_token": existing_token},
-                {"keys": [google_jwk]},
-            ],
+            side_effect=[{"id_token": make_token(existing_claims)}, {"keys": [google_jwk]}],
         ):
-            existing_login = client.post(
-                "/api/auth/google/callback",
-                json={
-                    "code": "existing-user-provider-code",
-                    "redirect_uri": "http://localhost:5173/",
-                },
+            start_google_flow(existing_state)
+            _, existing_login, _ = self.google_callback_and_exchange(
+                "existing-user-provider-code", existing_state
             )
         self.assertEqual(existing_login.status_code, 200)
         self.assertEqual(existing_login.json()["user"]["id"], existing_profile["id"])
         self.assertEqual(existing_login.json()["user"]["name"], "Updated Google Profile")
+        with auth.db_session() as connection:
+            linked_user = connection.execute(
+                "SELECT google_sub, password_hash FROM users WHERE id = ?",
+                (existing_profile["id"],),
+            ).fetchone()
+        self.assertEqual(linked_user["google_sub"], existing_claims["sub"])
+        self.assertIsNotNone(linked_user["password_hash"])
         self.assertEqual(
-            existing_login.json()["user"]["avatar"],
-            "https://profiles.example.test/updated-google-user.png",
+            client.post(
+                "/api/auth/login",
+                json={"email": existing_email, "password": self.password},
+            ).status_code,
+            200,
         )
-        password_login = client.post(
-            "/api/auth/login",
-            json={"email": existing_email, "password": self.password},
-        )
-        self.assertEqual(password_login.status_code, 200)
 
-        unverified_token = jwt.encode(
-            {**claims, "email_verified": "false"},
-            google_signing_key,
-            algorithm="RS256",
-            headers={"kid": "google-test-key"},
-        )
-        with patch.dict(
-            os.environ,
-            {
-                "GOOGLE_CLIENT_ID": client_id,
-                "GOOGLE_CLIENT_SECRET": "test-client-secret",
-                "GOOGLE_REDIRECT_URI": "http://localhost:5173/",
-            },
-        ), patch.object(auth, "http_json", return_value={"keys": [google_jwk]}):
-            rejected = client.post(
-                "/api/auth/google/callback",
-                json={"id_token": unverified_token, "redirect_uri": "http://localhost:5173/"},
+        repeat_state = f"r{uuid4().hex}"
+        with patch.dict(os.environ, oauth_env), patch.object(
+            auth,
+            "http_json",
+            side_effect=[{"id_token": make_token(existing_claims)}, {"keys": [google_jwk]}],
+        ):
+            start_google_flow(repeat_state)
+            _, repeat_login, _ = self.google_callback_and_exchange(
+                "repeat-google-login-code", repeat_state
             )
-        self.assertEqual(rejected.status_code, 401)
+        google_token = repeat_login.json()["token"]
+        self.assertEqual(
+            client.get(
+                "/api/auth/me",
+                headers={"Authorization": f"Bearer {google_token}"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            client.post(
+                "/api/auth/logout",
+                headers={"Authorization": f"Bearer {google_token}"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            client.get(
+                "/api/auth/me",
+                headers={"Authorization": f"Bearer {google_token}"},
+            ).status_code,
+            401,
+        )
+
+        conflicting_email = f"conflicting-{uuid4().hex[:12]}@example.test"
+        self.signup(email=conflicting_email)
+        conflicting_claims = {**existing_claims, "email": conflicting_email}
+        conflict_state = f"c{uuid4().hex}"
+        with patch.dict(os.environ, oauth_env), patch.object(
+            auth,
+            "http_json",
+            side_effect=[{"id_token": make_token(conflicting_claims)}, {"keys": [google_jwk]}],
+        ):
+            start_google_flow(conflict_state)
+            conflict, conflict_exchange, conflict_fragment = self.google_callback_and_exchange(
+                "conflicting-google-login-code", conflict_state
+            )
+        self.assertEqual(conflict.status_code, 303)
+        self.assertIsNone(conflict_exchange)
+        self.assertEqual(conflict_fragment["oauth_error"], ["account_conflict"])
+
+        unverified_state = f"i{uuid4().hex}"
+        with patch.dict(os.environ, oauth_env), patch.object(
+            auth,
+            "http_json",
+            side_effect=[
+                {"id_token": make_token({**claims, "email_verified": "false"})},
+                {"keys": [google_jwk]},
+            ],
+        ):
+            start_google_flow(unverified_state)
+            _, unverified_exchange, unverified_fragment = self.google_callback_and_exchange(
+                "unverified-google-code", unverified_state
+            )
+        self.assertIsNone(unverified_exchange)
+        self.assertEqual(unverified_fragment["oauth_error"], ["authentication_failed"])
+
+        cancel_state = f"x{uuid4().hex}"
+        with patch.dict(os.environ, oauth_env):
+            start_google_flow(cancel_state)
+            cancelled = client.get(
+                "/api/auth/google/callback",
+                params={"state": cancel_state, "error": "access_denied"},
+                follow_redirects=False,
+            )
+        cancel_fragment = parse_qs(urlparse(cancelled.headers["location"]).fragment)
+        self.assertEqual(cancel_fragment["oauth_error"], ["access_denied"])
+        self.assertEqual(cancel_fragment["state"], [cancel_state])
+
+        unavailable_state = f"u{uuid4().hex}"
+        with patch.dict(os.environ, oauth_env), patch.object(
+            auth, "http_json", side_effect=RuntimeError("private Google provider response")
+        ):
+            start_google_flow(unavailable_state)
+            unavailable, unavailable_exchange, unavailable_fragment = (
+                self.google_callback_and_exchange("unavailable-provider-code", unavailable_state)
+            )
+        self.assertEqual(unavailable.status_code, 303)
+        self.assertIsNone(unavailable_exchange)
+        self.assertEqual(unavailable_fragment["oauth_error"], ["temporarily_unavailable"])
+        self.assertNotIn("private Google provider response", unavailable.headers["location"])
 
     def test_apple_form_post_validates_signature_and_exchanges_single_use_ticket(self):
         signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)

@@ -41,6 +41,39 @@ function createOAuthState(): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+function getOAuthCallbackErrorMessage(): string | null {
+  const params = new URLSearchParams(window.location.search);
+  const fragment = new URLSearchParams(window.location.hash.slice(1));
+  const oauthError =
+    params.get('oauth_error') || fragment.get('oauth_error') || params.get('error');
+  const provider =
+    params.get('oauth_provider') ||
+    fragment.get('oauth_provider') ||
+    sessionStorage.getItem('mediguide_oauth_provider');
+  const state = params.get('state') || fragment.get('state');
+  const expectedState = sessionStorage.getItem('mediguide_oauth_state');
+  const oauthTicket = fragment.get('oauth_ticket');
+  if (!oauthError && !oauthTicket && !(provider === 'google' && state)) return null;
+
+  if (!state || !expectedState || state !== expectedState || provider !== 'google') {
+    return 'OAuth state validation failed. Please try again.';
+  }
+
+  if (!oauthError && !oauthTicket) {
+    return 'Google sign-in did not return a valid authentication ticket.';
+  }
+
+  const errorMessages: Record<string, string> = {
+    access_denied: 'Google sign-in was cancelled.',
+    account_conflict: 'This Google account conflicts with an existing user account.',
+    not_configured: 'Google sign-in is not configured on the server.',
+    temporarily_unavailable: 'Google sign-in is temporarily unavailable. Please try again later.',
+  };
+  return oauthError
+    ? errorMessages[oauthError] || 'Google sign-in could not be completed. Please try again.'
+    : null;
+}
+
 export const LoginPage: React.FC<LoginPageProps> = ({
   language,
   onLoginSuccess,
@@ -53,7 +86,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const [rememberMe, setRememberMe] = useState(true);
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(getOAuthCallbackErrorMessage);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   // Modal states
@@ -95,13 +128,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const fragment = new URLSearchParams(window.location.hash.slice(1));
-    const code = params.get('code');
     const provider =
       params.get('oauth_provider') ||
       fragment.get('oauth_provider') ||
       sessionStorage.getItem('mediguide_oauth_provider');
     const state = params.get('state') || fragment.get('state');
     const expectedState = sessionStorage.getItem('mediguide_oauth_state');
+    const oauthTicket = fragment.get('oauth_ticket');
     const oauthError =
       params.get('oauth_error') || fragment.get('oauth_error') || params.get('error');
     const resetTokenFromLink = fragment.get('reset_token');
@@ -110,45 +143,58 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       window.history.replaceState({}, document.title, `${window.location.pathname}${window.location.search}`);
     }
 
-    if (oauthError) {
-      setErrorMessage(`OAuth authentication error: ${oauthError}`);
-      oauthHandled.current = true;
+    if (!oauthError && !oauthTicket) return;
+    if (oauthHandled.current) return;
+    oauthHandled.current = true;
+
+    const clearOAuthState = () => {
+      sessionStorage.removeItem('mediguide_oauth_state');
+      sessionStorage.removeItem('mediguide_oauth_provider');
+      sessionStorage.removeItem('mediguide_oauth_redirect_uri');
+    };
+    const clearCallbackUrl = () => {
       window.history.replaceState({}, document.title, window.location.pathname);
+    };
+
+    if (!state || !expectedState || state !== expectedState || provider !== 'google') {
+      clearOAuthState();
+      clearCallbackUrl();
       return;
     }
 
-    if (code && !oauthHandled.current) {
-      oauthHandled.current = true;
-      const handleOAuthReturn = async () => {
-        try {
-          setLoading(true);
-          if (!state || !expectedState || state !== expectedState) {
-            throw new Error('OAuth state validation failed. Please try again.');
-          }
-          if (provider !== 'google') {
-            throw new Error('OAuth provider response was invalid. Please try again.');
-          }
-          const res = await exchangeGoogleOAuth({
-            code,
-            redirect_uri: sessionStorage.getItem('mediguide_oauth_redirect_uri') || undefined,
-          });
-          if (res.success && res.user && res.token) {
-            onLoginSuccess(res.user, res.token, rememberMe);
-          } else {
-            setErrorMessage(res.message || 'OAuth authentication failed.');
-          }
-        } catch (err: unknown) {
-          setErrorMessage(err instanceof Error ? err.message : 'Failed to exchange authorization code.');
-        } finally {
-          setLoading(false);
-          sessionStorage.removeItem('mediguide_oauth_state');
-          sessionStorage.removeItem('mediguide_oauth_provider');
-          sessionStorage.removeItem('mediguide_oauth_redirect_uri');
-          window.history.replaceState({}, document.title, window.location.pathname);
-        }
-      };
-      handleOAuthReturn();
+    if (oauthError) {
+      clearOAuthState();
+      clearCallbackUrl();
+      return;
     }
+
+    if (!oauthTicket) {
+      clearOAuthState();
+      clearCallbackUrl();
+      return;
+    }
+
+    const handleOAuthReturn = async () => {
+      try {
+        setLoading(true);
+        const res = await exchangeGoogleOAuth({
+          ticket: oauthTicket,
+          remember_me: rememberMe,
+        });
+        if (res.success && res.user && res.token) {
+          onLoginSuccess(res.user, res.token, rememberMe);
+        } else {
+          setErrorMessage(res.message || 'Google sign-in could not be completed.');
+        }
+      } catch (err: unknown) {
+        setErrorMessage(err instanceof Error ? err.message : 'Failed to complete Google sign-in.');
+      } finally {
+        setLoading(false);
+        clearOAuthState();
+        clearCallbackUrl();
+      }
+    };
+    handleOAuthReturn();
   }, [onLoginSuccess, rememberMe]);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -282,7 +328,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       const res = await fetchGoogleAuthUrl(state);
 
       if (res.configured && res.auth_url) {
-        sessionStorage.setItem('mediguide_oauth_redirect_uri', res.redirect_uri || '');
         sessionStorage.removeItem('mediguide_guest');
         window.location.href = res.auth_url;
       } else {
